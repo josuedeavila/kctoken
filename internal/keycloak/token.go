@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -31,6 +32,17 @@ type Request struct {
 }
 
 var httpClient = &http.Client{Timeout: 15 * time.Second}
+
+// UserAgent names the tool and where it lives, so whoever reads the
+// Keycloak access logs can tell these requests apart from unknown traffic.
+var UserAgent = "kctoken/" + version() + " (+https://github.com/josuedeavila/kctoken)"
+
+func version() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 // ValidateBaseURL accepts https URLs, and http only for loopback hosts.
 func ValidateBaseURL(raw string) error {
@@ -82,6 +94,7 @@ func FetchToken(ctx context.Context, r Request) (Token, error) {
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

@@ -30,6 +30,10 @@ func TestFetchToken(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if !strings.HasPrefix(r.UserAgent(), "kctoken/") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		_ = r.ParseForm()
 		if r.Form.Get("grant_type") != "client_credentials" || r.Form.Get("client_id") != "svc" {
 			w.WriteHeader(http.StatusBadRequest)
