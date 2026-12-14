@@ -7,7 +7,7 @@ _kctoken() {
   local cur=${COMP_WORDS[COMP_CWORD]} i
   COMPREPLY=()
   if (( COMP_CWORD == 1 )); then
-    mapfile -t COMPREPLY < <(compgen -W "get exec claims list completion help" -- "$cur")
+    mapfile -t COMPREPLY < <(compgen -W "get exec request claims list completion guard help" -- "$cur")
     return
   fi
   local cmd=${COMP_WORDS[1]}
@@ -24,6 +24,7 @@ _kctoken() {
     get) flags="-print -fresh -clear-after" ;;
     exec) flags="-fresh -env --" ;;
     claims) flags="-fresh" ;;
+    request) flags="-d -H -yes -fresh GET POST PUT PATCH DELETE" ;;
     list) flags="-q" ;;
     completion) mapfile -t COMPREPLY < <(compgen -W "bash zsh" -- "$cur"); return ;;
     *) return ;;
@@ -47,9 +48,11 @@ _kctoken() {
   cmds=(
     'get:copia o token para o clipboard'
     'exec:roda um comando com o token no ambiente'
+    'request:chama a API com o token (não-GET pede confirmação)'
     'claims:mostra o payload do token'
     'list:lista os clients'
     'completion:script de autocompletar'
+    'guard:hook PreToolUse do Claude Code'
     'help:ajuda'
   )
   if (( CURRENT == 2 )); then
@@ -68,6 +71,7 @@ _kctoken() {
     get) _alternative 'flags:flag:(-print -fresh -clear-after)' 'clients:client:compadd -a names' ;;
     exec) _alternative 'flags:flag:(-fresh -env --)' 'clients:client:compadd -a names' ;;
     claims) _alternative 'flags:flag:(-fresh)' 'clients:client:compadd -a names' ;;
+    request) _alternative 'flags:flag:(-d -H -yes -fresh)' 'methods:método:(GET POST PUT PATCH DELETE)' 'clients:client:compadd -a names' ;;
     list) _values 'flag' -q ;;
     completion) _values 'shell' bash zsh ;;
   esac
