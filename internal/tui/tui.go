@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ const (
 	screenList screen = iota
 	screenForm
 	screenConfirmDelete
+	screenConfirmSave
 	screenInspect
 )
 
@@ -43,14 +45,16 @@ const (
 )
 
 var (
-	okStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#04B575"))
-	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5F87"))
-	mutedStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#777777"))
-	labelStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#7D56F4")).Bold(true)
-	titleStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFFDF5")).Background(lipgloss.Color("#7D56F4")).Padding(0, 1)
-	statusStyle = lipgloss.NewStyle().Padding(0, 2)
-	dialogStyle = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).
+	okStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#04B575"))
+	errStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5F87"))
+	mutedStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#777777"))
+	labelStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#7D56F4")).Bold(true)
+	titleStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFFDF5")).Background(lipgloss.Color("#7D56F4")).Padding(0, 1)
+	statusStyle  = lipgloss.NewStyle().Padding(0, 2)
+	changedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFB86C")).Bold(true)
+	dialogStyle  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("#FF5F87")).Padding(1, 3).Margin(1, 2)
+	saveDialogStyle = dialogStyle.BorderForeground(lipgloss.Color("#7D56F4"))
 )
 
 type keyMap struct {
@@ -89,6 +93,13 @@ func (i item) FilterValue() string {
 
 type formData struct {
 	name, env, baseURL, realm, clientID, scope, secret string
+}
+
+// pendingSave is a filled form waiting for confirmation before it is written.
+type pendingSave struct {
+	client     store.Client
+	secret     string
+	secretNote string // what happens to the secret, for the dialog
 }
 
 type tokenMsg struct {
@@ -134,6 +145,7 @@ type Model struct {
 	formData *formData
 	formMode formMode
 	target   *store.Client // client being edited, cloned or deleted
+	pending  *pendingSave
 	insp     *inspection
 
 	busy          bool
@@ -207,6 +219,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateForm(msg)
 	case screenConfirmDelete:
 		return m.updateConfirm(msg)
+	case screenConfirmSave:
+		return m.updateConfirmSave(msg)
 	case screenInspect:
 		return m.updateInspect(msg)
 	default:
@@ -229,11 +243,14 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Batch(m.spinner.Tick, m.copyToken(sel, key.Matches(k, keys.Fresh)))
 		case key.Matches(k, keys.Add):
-			return m.openForm(formNew, nil)
+			m.setStatus("", false)
+			return m.openForm(formNew, nil, nil)
 		case key.Matches(k, keys.Edit) && hasSel:
-			return m.openForm(formEdit, &sel)
+			m.setStatus("", false)
+			return m.openForm(formEdit, &sel, nil)
 		case key.Matches(k, keys.Clone) && hasSel:
-			return m.openForm(formClone, &sel)
+			m.setStatus("", false)
+			return m.openForm(formClone, &sel, nil)
 		case key.Matches(k, keys.Delete) && hasSel:
 			m.target, m.screen = &sel, screenConfirmDelete
 			return m, nil
@@ -348,11 +365,15 @@ func (m Model) updateInspect(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) openForm(mode formMode, c *store.Client) (tea.Model, tea.Cmd) {
-	d := &formData{}
+// openForm shows the client form, filled from d if given (back from the
+// confirmation), else from c.
+func (m Model) openForm(mode formMode, c *store.Client, d *formData) (tea.Model, tea.Cmd) {
 	title, secretDesc := "Novo client", ""
-	if c != nil {
-		d.name, d.env, d.baseURL, d.realm, d.clientID, d.scope = c.Name, c.Env, c.BaseURL, c.Realm, c.ClientID, c.Scope
+	if d == nil {
+		d = &formData{}
+		if c != nil {
+			d.name, d.env, d.baseURL, d.realm, d.clientID, d.scope = c.Name, c.Env, c.BaseURL, c.Realm, c.ClientID, c.Scope
+		}
 	}
 	switch mode {
 	case formEdit:
@@ -408,20 +429,42 @@ func (m Model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setStatus("Edição cancelada.", false)
 		return m, nil
 	case huh.StateCompleted:
-		saved, err := m.saveForm()
-		m.closeForm()
-		if err != nil {
-			m.setStatus("Erro ao salvar: "+err.Error(), true)
-			return m, nil
-		}
-		m.refresh(saved.ID)
-		m.setStatus("Client "+saved.Name+" salvo.", false)
-		return m, nil
+		return m.reviewForm()
 	}
 	return m, cmd
 }
 
-func (m Model) saveForm() (store.Client, error) {
+// reviewForm checks the filled form and asks for confirmation before any
+// write. An edit that changes nothing writes nothing.
+func (m Model) reviewForm() (tea.Model, tea.Cmd) {
+	c, secret, note, err := m.formClient()
+	if err == nil {
+		err = m.store.Check(c)
+	}
+	if err != nil {
+		return m.reopenForm(err.Error(), true)
+	}
+	if m.formMode == formEdit && secret == "" && c == *m.target {
+		m.closeForm()
+		m.setStatus("Nada alterado.", false)
+		return m, nil
+	}
+	m.pending = &pendingSave{client: c, secret: secret, secretNote: note}
+	m.form, m.screen = nil, screenConfirmSave
+	m.setStatus("", false)
+	return m, nil
+}
+
+// reopenForm goes back to the form with what was typed.
+func (m Model) reopenForm(status string, isErr bool) (tea.Model, tea.Cmd) {
+	m.clearPending()
+	m.setStatus(status, isErr)
+	return m.openForm(m.formMode, m.target, m.formData)
+}
+
+// formClient builds the client to save from the form, with its secret and a
+// note on what happens to the secret.
+func (m Model) formClient() (store.Client, string, string, error) {
 	d := m.formData
 	c := store.Client{
 		Name:     strings.TrimSpace(d.name),
@@ -432,21 +475,102 @@ func (m Model) saveForm() (store.Client, error) {
 		Scope:    strings.TrimSpace(d.scope),
 	}
 	secret := strings.TrimSpace(d.secret)
+	note := "novo"
 	switch m.formMode {
 	case formEdit:
 		c.ID = m.target.ID
+		if secret == "" {
+			note = "mantido"
+		} else {
+			note = "substituído"
+		}
 	case formClone:
 		if secret == "" {
 			var err error
 			if secret, err = m.store.Secret(m.target.ID); err != nil {
-				return store.Client{}, fmt.Errorf("ler secret de %s: %w", m.target.Name, err)
+				return store.Client{}, "", "", fmt.Errorf("ler secret de %s: %w", m.target.Name, err)
 			}
+			note = "copiado de " + m.target.Name
 		}
 	}
-	return m.store.Save(c, secret)
+	return c, secret, note, nil
+}
+
+func (m Model) updateConfirmSave(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return m, nil
+	}
+	switch k.String() {
+	case "y", "s":
+		saved, err := m.store.Save(m.pending.client, m.pending.secret)
+		if err != nil {
+			return m.reopenForm("Erro ao salvar: "+err.Error(), true)
+		}
+		m.closeForm()
+		m.refresh(saved.ID)
+		m.setStatus("Client "+saved.Name+" salvo.", false)
+	case "n", "esc", "q":
+		return m.reopenForm("", false)
+	case "ctrl+c":
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+// saveDialog lists what will be written; on edit and clone, the fields that
+// differ from the original show old → new.
+func (m Model) saveDialog() string {
+	c := m.pending.client
+	var orig store.Client
+	if m.target != nil {
+		orig = *m.target
+	}
+	var title string
+	switch m.formMode {
+	case formNew:
+		title = fmt.Sprintf("Adicionar o client %q?", c.Name)
+	case formEdit:
+		title = fmt.Sprintf("Salvar as alterações em %q?", orig.Name)
+	case formClone:
+		title = fmt.Sprintf("Adicionar %q, clone de %q?", c.Name, orig.Name)
+	}
+
+	show := func(v string) string { return cmp.Or(v, "-") }
+	var b strings.Builder
+	b.WriteString(title + "\n")
+	for _, f := range []struct{ label, old, new string }{
+		{"Nome", orig.Name, c.Name},
+		{"Ambiente", orig.Env, c.Env},
+		{"URL", orig.BaseURL, c.BaseURL},
+		{"Realm", orig.Realm, c.Realm},
+		{"Client ID", orig.ClientID, c.ClientID},
+		{"Scope", orig.Scope, c.Scope},
+	} {
+		value := show(f.new)
+		if m.target != nil && f.old != f.new {
+			value = changedStyle.Render(show(f.old) + " → " + show(f.new))
+		}
+		fmt.Fprintf(&b, "\n%s %s", labelStyle.Render(fmt.Sprintf("%-10s", f.label)), value)
+	}
+	secret := m.pending.secretNote
+	if secret == "substituído" || secret == "novo" && m.formMode == formClone {
+		secret = changedStyle.Render(secret)
+	}
+	fmt.Fprintf(&b, "\n%s %s", labelStyle.Render(fmt.Sprintf("%-10s", "Secret")), secret)
+	b.WriteString("\n\n" + mutedStyle.Render("y/s confirma · n/esc volta ao formulário"))
+	return saveDialogStyle.Render(b.String())
+}
+
+func (m *Model) clearPending() {
+	if m.pending != nil {
+		m.pending.secret = ""
+	}
+	m.pending = nil
 }
 
 func (m *Model) closeForm() {
+	m.clearPending()
 	if m.formData != nil {
 		m.formData.secret = ""
 	}
@@ -480,7 +604,9 @@ func (m Model) View() tea.View {
 	var content string
 	switch m.screen {
 	case screenForm:
-		content = lipgloss.NewStyle().Padding(1, 2).Render(m.form.View())
+		content = lipgloss.NewStyle().Padding(1, 2).Render(m.form.View()) + "\n" + m.statusLine()
+	case screenConfirmSave:
+		content = m.saveDialog()
 	case screenConfirmDelete:
 		content = dialogStyle.Render(fmt.Sprintf(
 			"Remover %q e o secret dele do keyring?\n\n%s",

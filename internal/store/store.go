@@ -96,6 +96,10 @@ func (s *Store) List() []Client {
 func (s *Store) Ref(c Client) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.refLocked(c)
+}
+
+func (s *Store) refLocked(c Client) string {
 	n := 0
 	for _, x := range s.clients {
 		if strings.EqualFold(x.Name, c.Name) {
@@ -144,11 +148,34 @@ func (s *Store) Secret(id string) (string, error) {
 	return s.secrets.Get(id)
 }
 
+// ErrDuplicate is returned when another client has the same name and
+// environment: neither could be told apart on the command line.
+var ErrDuplicate = errors.New("já existe um client com esse nome e ambiente")
+
+// Check reports whether c can be saved without clashing with another client.
+func (s *Store) Check(c Client) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.check(c)
+}
+
+func (s *Store) check(c Client) error {
+	for _, x := range s.clients {
+		if x.ID != c.ID && strings.EqualFold(x.Name, c.Name) && strings.EqualFold(x.Env, c.Env) {
+			return fmt.Errorf("%w (%s)", ErrDuplicate, s.refLocked(x))
+		}
+	}
+	return nil
+}
+
 // Save creates (empty ID) or updates a client. An empty secret on update
 // keeps the current one.
 func (s *Store) Save(c Client, secret string) (Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.check(c); err != nil {
+		return Client{}, err
+	}
 	idx := slices.IndexFunc(s.clients, func(x Client) bool { return x.ID == c.ID })
 	if c.ID == "" || idx < 0 {
 		if secret == "" {

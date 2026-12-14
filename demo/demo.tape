@@ -56,6 +56,10 @@ Enter
 Type "reports-secret" Sleep 500ms Enter
 Sleep 2s
 
+# confirmar a escrita
+Type "y"
+Sleep 1.5s
+
 # roles comuns viram etiquetas
 Type "i"
 Sleep 3.5s

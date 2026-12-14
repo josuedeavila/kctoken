@@ -161,6 +161,7 @@ func TestAddCopyCacheAndFresh(t *testing.T) {
 
 	press(tm, "a")
 	fillForm(tm, "core", "prd", baseURL, "demo", "demo-orders", "", "s3cr3t")
+	press(tm, "y")
 	eventually(t, "client saved", func() bool { return len(s.List()) == 1 })
 	if c := s.List()[0]; c.Env != "prd" || c.ClientID != "demo-orders" {
 		t.Fatalf("unexpected client: %+v", c)
@@ -233,6 +234,7 @@ func TestCloneKeepsSecret(t *testing.T) {
 	press(tm, "c", "enter")                                 // keep the name
 	press(tm, "backspace", "backspace", "backspace", "hml") // prd -> hml
 	fillForm(tm, "", "", "", "", "", "")                    // keep the rest, empty secret
+	press(tm, "y")
 	eventually(t, "clone saved", func() bool { return len(s.List()) == 2 })
 	_ = tm.Quit()
 
@@ -245,5 +247,84 @@ func TestCloneKeepsSecret(t *testing.T) {
 	}
 	if got, _ := secrets.Get(clone.ID); got != "s3cr3t" {
 		t.Fatalf("clone secret = %q, want the source secret", got)
+	}
+}
+
+func TestSaveAsksConfirmation(t *testing.T) {
+	baseURL, _ := fakeKeycloak(t)
+	s, secrets, _, tm := setup(t, nil)
+
+	press(tm, "a")
+	fillForm(tm, "core", "prd", baseURL, "demo", "demo-orders", "", "s3cr3t")
+	press(tm, "n") // back to the form, nothing written
+	time.Sleep(100 * time.Millisecond)
+	if len(s.List()) != 0 || len(secrets.m) != 0 {
+		t.Fatalf("written before confirmation: %+v", s.List())
+	}
+
+	fillForm(tm, "", "", "", "", "", "", "") // the form kept every value
+	press(tm, "y")
+	eventually(t, "client saved", func() bool { return len(s.List()) == 1 })
+	c := s.List()[0]
+	if got, _ := secrets.Get(c.ID); got != "s3cr3t" || c.Env != "prd" {
+		t.Fatalf("unexpected client %+v, secret %q", c, got)
+	}
+	_ = tm.Quit()
+}
+
+func TestEditWithoutChangesWritesNothing(t *testing.T) {
+	var c store.Client
+	s, _, _, tm := setup(t, func(s *store.Store) {
+		var err error
+		if c, err = s.Save(store.Client{Name: "core", BaseURL: "https://kc.example.com", Realm: "demo", ClientID: "x"}, "s3cr3t"); err != nil {
+			t.Fatal(err)
+		}
+		s.CacheToken(c.ID, store.CachedToken{AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour)})
+	})
+
+	press(tm, "e")
+	fillForm(tm, "", "", "", "", "", "", "")
+	_ = tm.Quit()
+	final := tm.FinalModel(t).(Model)
+	if final.screen != screenList || final.status != "Nada alterado." {
+		t.Fatalf("screen = %v, status = %q", final.screen, final.status)
+	}
+	if _, ok := s.Token(c.ID, 0); !ok {
+		t.Fatal("cached token dropped by an edit that changed nothing")
+	}
+}
+
+func TestDuplicateRejected(t *testing.T) {
+	s, _, _, tm := setup(t, func(s *store.Store) {
+		if _, err := s.Save(store.Client{Name: "core", Env: "prd"}, "x"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	press(tm, "a")
+	fillForm(tm, "CORE", "PRD", "https://kc.example.com", "demo", "y", "", "s3cr3t")
+	_ = tm.Quit()
+	final := tm.FinalModel(t).(Model)
+	if final.screen != screenForm || !final.statusErr || !strings.Contains(final.status, "já existe") {
+		t.Fatalf("screen = %v, status = %q", final.screen, final.status)
+	}
+	if len(s.List()) != 1 {
+		t.Fatal("duplicate saved")
+	}
+}
+
+func TestSaveDialogShowsChanges(t *testing.T) {
+	orig := store.Client{ID: "1", Name: "core", Env: "prd", BaseURL: "https://a", Realm: "demo", ClientID: "x"}
+	edited := orig
+	edited.BaseURL = "https://b"
+	m := Model{formMode: formEdit, target: &orig, pending: &pendingSave{client: edited, secretNote: "mantido"}}
+	got := m.saveDialog()
+	for _, want := range []string{`Salvar as alterações em "core"?`, "https://a → https://b", "mantido"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dialog misses %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "prd →") {
+		t.Errorf("unchanged field shown as changed:\n%s", got)
 	}
 }

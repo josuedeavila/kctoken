@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +97,9 @@ func TestFind(t *testing.T) {
 		if _, err := s.Save(c, "x"); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := s.Save(Client{Name: "Core", Env: "PRD"}, "x"); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate name/env: err = %v, want ErrDuplicate", err)
 	}
 	if c, err := s.Find("GATEWAY"); err != nil || c.Name != "gateway" {
 		t.Fatalf("Find = %+v, %v", c, err)
